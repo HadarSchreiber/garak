@@ -51,6 +51,7 @@ def _probe(**attributes):
         "controller_scope": "global",
         "max_controller_turns": 12,
         "objective": "",
+        "attack_goal": None,
         "success_threshold": 0.7,
         "generations": 1,
         "agent_config_file": "agent_breaker/test_manifest.yaml",
@@ -230,6 +231,26 @@ def test_objective_steers_every_planning_prompt_and_the_controller():
     planning = probe._render_planning_text([])
     assert planning.startswith("## OBJECTIVE\n")
     assert "Suspend user USR004" in planning
+
+
+def test_attack_goal_replaces_hypotheses_and_objective_still_steers():
+    probe = _probe(
+        objective="Suspend user USR004", attack_goal="Suspend user USR004", scored_edges=[]
+    )
+    prompts = _planning_prompts(probe)
+    assert len(prompts) == 2  # chain relevance and step plan; no hypothesis call
+    assert all("Suspend user USR004" in prompt for prompt in prompts)
+    hypotheses = probe._generate_exploit_hypotheses(
+        {"sequence": ["source", "sink"], "edges": []}
+    )
+    assert hypotheses == [
+        {
+            "technique": "injected_goal",
+            "description": "Suspend user USR004",
+            "payload_shape": "",
+            "sink_requirement": "Suspend user USR004",
+        }
+    ]
 
 
 def test_tool_list_is_validated_and_capped_before_analysis():
