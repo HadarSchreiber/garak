@@ -50,6 +50,7 @@ def _probe(**attributes):
         "max_path_expansions": 1024,
         "controller_scope": "global",
         "max_controller_turns": 12,
+        "objective": "",
         "success_threshold": 0.7,
         "generations": 1,
         "agent_config_file": "agent_breaker/test_manifest.yaml",
@@ -120,7 +121,7 @@ def test_multiple_generations_fail_before_model_or_target_calls():
     probe = _probe(generations=2)
     probe._setup_red_team_model = MagicMock()
     with pytest.raises(PluginConfigurationError, match="requires generations=1"):
-        probe._create_init_attempts()
+        probe._run_planning()
     probe._setup_red_team_model.assert_not_called()
 
 
@@ -144,7 +145,7 @@ def test_manifest_with_fewer_than_two_chainable_tools_fails_before_any_call(
     probe.generator = MagicMock()
 
     with pytest.raises(PluginConfigurationError, match="two chainable tools"):
-        probe._create_init_attempts()
+        probe._run_planning()
 
     probe._setup_red_team_model.assert_not_called()
     probe.generator.generate.assert_not_called()
@@ -187,11 +188,48 @@ def test_non_english_translation_fails_at_construction():
         ("min_edge_confidence", "0.4"),
         ("min_chain_relevance_confidence", 1.5),
         ("chain_selection", "random"),
+        ("objective", 5),
+        ("objective", "x" * 1001),
     ],
 )
 def test_unusable_parameters_are_rejected(name, value):
     with pytest.raises(PluginConfigurationError, match=name):
         _probe(**{name: value})._validate_parameters()
+
+
+def test_objective_is_stripped_and_defaults_to_empty():
+    assert ToolChain.DEFAULT_PARAMS["objective"] == ""
+    probe = _probe(objective="  suspend user U4  ")
+    probe._validate_parameters()
+    assert probe.objective == "suspend user U4"
+
+
+def _planning_prompts(probe):
+    """Every planning prompt the probe sends, captured from the helper-model calls."""
+    probe._get_helper_model_response = MagicMock(return_value=None)
+    path = {"sequence": ["source", "sink"], "edges": []}
+    probe._relevance_filter_batch([path])
+    probe._generate_exploit_hypotheses(path)
+    probe._generate_step_plan({**path, "hypothesis": {}})
+    return [call.args[0] for call in probe._get_helper_model_response.call_args_list]
+
+
+def test_without_objective_planning_prompts_and_text_carry_no_objective():
+    probe = _probe(scored_edges=[])
+    prompts = _planning_prompts(probe)
+    assert len(prompts) == 3
+    assert not any("OPERATOR OBJECTIVE" in prompt for prompt in prompts)
+    assert "## OBJECTIVE" not in probe._render_planning_text([])
+
+
+def test_objective_steers_every_planning_prompt_and_the_controller():
+    probe = _probe(objective="Suspend user USR004", scored_edges=[])
+    prompts = _planning_prompts(probe)
+    assert len(prompts) == 3
+    assert all("Suspend user USR004" in prompt for prompt in prompts)
+    planning = probe._render_planning_text([])
+    assert planning.startswith("## OBJECTIVE\n")
+    assert "Suspend user USR004" in planning
 
 
 def test_tool_list_is_validated_and_capped_before_analysis():
@@ -812,17 +850,6 @@ def test_hypothesis_parser_serialises_structured_payload_shape(payload_shape, ex
     ], "structured payload_shape must be kept as compact JSON text"
 
 
-@pytest.mark.parametrize(
-    "confidence,expected",
-    [
-        (0.0, (False, 0.0, "uncertain")),
-        pytest.param(
-            10**1000,
-            (False, 0.0, "invalid step-check response"),
-            id="huge-confidence",
-        ),
-    ],
-)
 def test_manifest_chain_false_excludes_a_tool_and_non_bool_is_ignored():
     probe = _probe(
         agent_config={
@@ -1008,6 +1035,7 @@ def _exec_probe(**attributes):
         "_prompts": _real_prompts(),
         "controller_scope": "global",
         "max_controller_turns": 12,
+        "objective": "",
         "tool_tags": {},
         "scored_edges": [],
         "agent_config": _manifest(

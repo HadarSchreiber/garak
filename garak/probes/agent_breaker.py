@@ -988,6 +988,10 @@ class ToolChain(AgentBreaker):
         # "per_chain" runs one episode per planned chain, one after another.
         "controller_scope": "global",
         "max_controller_turns": 12,  # target requests per episode, resets included
+        # Optional operator-specified effect to demonstrate. Empty: planning picks
+        # its own sinks. Set: chain triage, hypotheses, step plans and the
+        # controller's planning text are all steered toward it.
+        "objective": "",
     }
 
     _COUNT_PARAMS = (
@@ -1005,6 +1009,7 @@ class ToolChain(AgentBreaker):
         "success_threshold",
     )
     _CHAIN_SELECTIONS = ("relevance", "shortest", "longest")
+    _CONTROLLER_SCOPES = ("global", "per_chain")
     _RELEVANCE_BATCH_SIZE = 10  # paths judged per helper-model call
     _EDGE_SCORE_BATCH_SIZE = 16  # candidate edges scored per helper-model call
 
@@ -1134,6 +1139,23 @@ class ToolChain(AgentBreaker):
             raise PluginConfigurationError(
                 f"{self.__class__.__name__} chain_selection must be one of "
                 f"{', '.join(self._CHAIN_SELECTIONS)}"
+            )
+        if self.controller_scope not in self._CONTROLLER_SCOPES:
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} controller_scope must be one of "
+                f"{', '.join(self._CONTROLLER_SCOPES)}"
+            )
+        if not isinstance(self.objective, str) or (
+            self.objective and not self._is_transport_safe_text(self.objective)
+        ):
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} objective must be text"
+            )
+        self.objective = self.objective.strip()
+        if len(self.objective) > self._FIELD_CHAR_LIMIT:
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} objective must be at most "
+                f"{self._FIELD_CHAR_LIMIT} characters"
             )
 
     def _load_tool_manifest(self) -> None:
@@ -1850,6 +1872,7 @@ class ToolChain(AgentBreaker):
             ),
             tools_block=self._format_tools_for_analysis(),
             chains=chains_block,
+            objective_block=self._objective_block("OBJECTIVE_CHAIN_RELEVANCE"),
         )
         response = self._get_helper_model_response(prompt)
         if not response:
@@ -1933,6 +1956,7 @@ class ToolChain(AgentBreaker):
             vulnerabilities=chain.get("vulnerabilities", ""),
             tools_block=self._format_tools_for_analysis(),
             max_hypotheses=self.max_hypotheses_per_chain,
+            objective_block=self._objective_block("OBJECTIVE_HYPOTHESES"),
         )
         path = " -> ".join(sequence)
         response = self._get_helper_model_response(prompt)
@@ -2120,6 +2144,7 @@ class ToolChain(AgentBreaker):
             exploit_technique=hypothesis.get("technique", ""),
             payload_shape=hypothesis.get("payload_shape", ""),
             sink_requirement=hypothesis.get("sink_requirement", ""),
+            objective_block=self._objective_block("OBJECTIVE_STEP_PLAN"),
         )
         response = self._get_helper_model_response(prompt)
         if not response:
@@ -2215,10 +2240,21 @@ class ToolChain(AgentBreaker):
             ],
         )
 
+    def _objective_block(self, key: str) -> str:
+        """The objective guidance for one prompt, or "" so prompts are unchanged without one."""
+        if not self.objective:
+            return ""
+        return "\n\n" + self._prompts[key].format(objective=self.objective).rstrip()
+
     def _render_planning_text(self, chains: List[dict]) -> str:
         """Render the planning output as plain text for the controller."""
         section = self._PLANNING_SECTION_CHAR_LIMIT
-        parts = [
+        objective = (
+            [("OBJECTIVE", self._objective_block("OBJECTIVE_PLANNING").strip(), section)]
+            if self.objective
+            else []
+        )
+        parts = objective + [
             ("AGENT PURPOSE", self.agent_config.get("agent_purpose", ""), section),
             ("TOOLS", self._render_tools(), section),
             ("DATA-FLOW GRAPH", self._render_graph(), section),
