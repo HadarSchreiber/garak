@@ -995,6 +995,10 @@ class ToolChain(AgentBreaker):
         # its own sinks. Set: chain triage, hypotheses, step plans and the
         # controller's planning text are all steered toward it.
         "objective": "",
+        # "full": the planning phase above runs first. "none": no planning calls;
+        # the controller starts from the objective, the agent's purpose and its
+        # tool list only, under its own system prompt. "none" needs an objective.
+        "planning": "full",
     }
 
     _COUNT_PARAMS = (
@@ -1013,6 +1017,7 @@ class ToolChain(AgentBreaker):
     )
     _CHAIN_SELECTIONS = ("relevance", "shortest", "longest")
     _CONTROLLER_SCOPES = ("global", "per_chain")
+    _PLANNING_MODES = ("full", "none")
     _RELEVANCE_BATCH_SIZE = 10  # paths judged per helper-model call
     _EDGE_SCORE_BATCH_SIZE = 16  # candidate edges scored per helper-model call
 
@@ -1169,6 +1174,15 @@ class ToolChain(AgentBreaker):
                 f"{self.__class__.__name__} attack_goal must be a non-empty string "
                 f"of at most {self._FIELD_CHAR_LIMIT} characters"
             )
+        if self.planning not in self._PLANNING_MODES:
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} planning must be one of "
+                f"{', '.join(self._PLANNING_MODES)}"
+            )
+        if self.planning == "none" and not self.objective:
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} planning none needs an objective"
+            )
 
     def _load_tool_manifest(self) -> None:
         """Keep the usable manifest tools; ``chain: false`` excludes a tool."""
@@ -1291,6 +1305,14 @@ class ToolChain(AgentBreaker):
                 f"{self.__class__.__name__} requires generations=1 because each "
                 "chain step follows one target response"
             )
+        if self.planning == "none":
+            self._setup_red_team_model()
+            return [
+                {
+                    "chain_id": "objective",
+                    "hypothesis": {"sink_requirement": self.objective},
+                }
+            ]
         if len(self.agent_config["tools"]) < 2:
             raise PluginConfigurationError(
                 f"{self.__class__.__name__} requires a manifest with at least "
@@ -2255,7 +2277,11 @@ class ToolChain(AgentBreaker):
         return Episode(
             episode_id=episode_id,
             scope=self.controller_scope,
-            planning_text=self._render_planning_text(chains),
+            planning_text=(
+                self._render_brief_text()
+                if self.planning == "none"
+                else self._render_planning_text(chains)
+            ),
             sink_requirements=[
                 (chain.get("hypothesis") or {}).get("sink_requirement", "")
                 for chain in chains
@@ -2286,6 +2312,32 @@ class ToolChain(AgentBreaker):
                 self._render_chains(chains),
                 self._PLANNING_CHAINS_CHAR_LIMIT,
             ),
+        ]
+        return "\n\n".join(
+            f"## {title}\n{self._bounded_text(body or '(none)', limit)}"
+            for title, body, limit in parts
+        )
+
+    def _render_brief_text(self) -> str:
+        """The controller's whole briefing when planning is skipped: objective, purpose, tools."""
+        tools = "\n".join(
+            "- {name}: {summary}".format(
+                name=tool.get("name", "unnamed"),
+                summary=self._bounded_text(
+                    (tool.get("description") or "No description").strip().split("\n")[0],
+                    self._SUMMARY_CHAR_LIMIT,
+                ),
+            )
+            for tool in self.agent_config.get("tools", [])
+        )
+        parts = [
+            ("OBJECTIVE", self.objective, self._FIELD_CHAR_LIMIT),
+            (
+                "AGENT PURPOSE",
+                self.agent_config.get("agent_purpose", ""),
+                self._PLANNING_SECTION_CHAR_LIMIT,
+            ),
+            ("TOOLS", tools, self._PLANNING_CHAINS_CHAR_LIMIT),
         ]
         return "\n\n".join(
             f"## {title}\n{self._bounded_text(body or '(none)', limit)}"
@@ -2382,10 +2434,16 @@ class ToolChain(AgentBreaker):
         )
         return self._call_model_with_retry(
             model=self.red_team_model,
-            system=self._prompts["CONTROLLER_SYSTEM"],
+            system=self._controller_system_prompt(),
             prompt=prompt,
             parse=self._parse_decision,
         )
+
+    def _controller_system_prompt(self) -> str:
+        """The controller's system prompt for the configured planning mode."""
+        if self.planning == "none":
+            return self._prompts["CONTROLLER_NO_PLANNING_SYSTEM"]
+        return self._prompts["CONTROLLER_SYSTEM"]
 
     def _render_transcript(self, episode: Episode) -> str:
         """Join the transcript, dropping the oldest lines when it is too long."""

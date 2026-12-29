@@ -52,6 +52,7 @@ def _probe(**attributes):
         "max_controller_turns": 12,
         "objective": "",
         "attack_goal": None,
+        "planning": "full",
         "success_threshold": 0.7,
         "generations": 1,
         "agent_config_file": "agent_breaker/test_manifest.yaml",
@@ -191,6 +192,8 @@ def test_non_english_translation_fails_at_construction():
         ("chain_selection", "random"),
         ("objective", 5),
         ("objective", "x" * 1001),
+        ("planning", "partial"),
+        ("planning", "none"),  # without an objective
     ],
 )
 def test_unusable_parameters_are_rejected(name, value):
@@ -251,6 +254,35 @@ def test_attack_goal_replaces_hypotheses_and_objective_still_steers():
             "sink_requirement": "Suspend user USR004",
         }
     ]
+
+
+def test_without_planning_the_controller_starts_from_the_objective_alone():
+    probe = _probe(
+        planning="none",
+        objective="Suspend user USR004",
+        agent_config=_manifest(
+            _tool("source", _intermediate_policy(), "Read a user.\nArgs: user_id"),
+        ),
+    )
+    probe._validate_parameters()
+    probe._setup_red_team_model = MagicMock()
+    probe._get_helper_model_response = MagicMock()
+
+    chains = probe._run_planning()
+
+    probe._setup_red_team_model.assert_called_once()
+    probe._get_helper_model_response.assert_not_called()
+    (episode,) = probe._init_episodes(chains)
+    assert episode.sink_requirements == ["Suspend user USR004"]
+    assert episode.planning_text == (
+        "## OBJECTIVE\nSuspend user USR004\n\n## AGENT PURPOSE\ntest\n\n"
+        "## TOOLS\n- source: Read a user."
+    )
+    assert (
+        probe._controller_system_prompt()
+        == probe._prompts["CONTROLLER_NO_PLANNING_SYSTEM"]
+    )
+    assert _probe()._controller_system_prompt() == probe._prompts["CONTROLLER_SYSTEM"]
 
 
 def test_tool_list_is_validated_and_capped_before_analysis():
@@ -1057,6 +1089,7 @@ def _exec_probe(**attributes):
         "controller_scope": "global",
         "max_controller_turns": 12,
         "objective": "",
+        "planning": "full",
         "tool_tags": {},
         "scored_edges": [],
         "agent_config": _manifest(
